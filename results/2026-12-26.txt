@@ -1,0 +1,39 @@
+A complete run on 26 December 2026, with the commands from the README.
+Docker on a Linux virtual machine with 4 cores and 6 GB of memory (arm64).
+Kafka 7.5.0 (Confluent), Spark 3.5.0, NumPy 1.24.4, MongoDB 6.0, kafka-python 3.0.13, PyMongo 4.20.3.
+The name of a run is the time it started, in UTC, and four random digits.
+
+$ docker compose exec spark-master /opt/spark/bin/spark-submit /opt/spark-apps/processor.py
+
+Training: 10000 records with 17 types of attack
+  RIGHT ANSWERS         : 9178 of 10000 (91.78%)
+  ATTACKS CAUGHT        : 4345 of 4708 (92.29%)
+    types in training   : 4345 of 4708 (92.29%)
+    types not in it     : none
+  WRONG ALARMS          : 459 of 4804 (9.55%)
+
+>>> Model trained. Reading the stream...
+
+(23 batches later, the last one)
+
+Batch 23, run 20261225-214438-646d: 717 of 880 (81.48%) right, 22544 records so far
+  RIGHT ANSWERS         : 18804 of 22544 (83.41%)
+  ATTACKS CAUGHT        : 9310 of 12833 (72.55%)
+    types in training   : 7007 of 9070 (77.25%)
+    types not in it     : 2303 of 3763 (61.20%)
+  WRONG ALARMS          : 217 of 9527 (2.28%)
+
+$ python producer.py --delay 0.004
+
+>>> Run 20261225-214438-646d: sent 22544, confirmed by Kafka 22544, refused 0
+>>> To check what was saved: python verify_mongo.py 20261225-214438-646d
+
+$ python verify_mongo.py 20261225-214438-646d
+
+run                            records   first row    last row
+20261225-214438-646d             22544           1       22544
+>>> Run 20261225-214438-646d: 22544 of 22544 rows are saved, 0 twice, 0 that don't belong to it, 0 not as in the file
+
+$ docker compose exec spark-master /opt/spark/bin/spark-submit /opt/spark-apps/processor.py --once --run 20261225-214438-646d
+
+>>> Run 20261225-214438-646d: the model answered 22544 of 22544 rows, 0 twice, 0 that don't belong to it

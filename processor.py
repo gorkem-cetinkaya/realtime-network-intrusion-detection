@@ -1,158 +1,179 @@
-from pyspark.sql import SparkSession
-from pyspark.sql.functions import from_json, col, split, when
-from pyspark.sql.types import StructType, StringType, ArrayType
-from pyspark.ml.feature import StringIndexer, VectorAssembler
-from pyspark.ml.classification import LogisticRegression
-from pyspark.ml import Pipeline
+"""Trains a model on part of KDDTrain+, then marks every connection that arrives through Kafka."""
+import argparse
+import sys
+from collections import Counter, defaultdict
+from itertools import islice
 
-# --- CONFIGURATION ---
+from pyspark.ml import Pipeline
+from pyspark.ml.classification import LogisticRegression
+from pyspark.ml.feature import OneHotEncoder, StringIndexer, VectorAssembler
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, count, from_json, split, when
+from pyspark.sql.types import ArrayType, IntegerType, StringType, StructType
+
+from runs import gaps, row_count, test_rows
+
 KAFKA_TOPIC = "network-traffic"
 KAFKA_BROKER = "kafka:9093"
 DATA_PATH = "/opt/spark-apps/data/KDDTrain+.txt"
+TRAINING_ROWS = 10_000  # from the top of the file. More of them change next to nothing, see compare_models.py
+TEXT_COLUMNS = ["protocol_type", "service", "flag"]
 
-# --- GLOBAL VARIABLES FOR ACCURACY ---
-GLOBAL_TOTAL_RECORDS = 0
-GLOBAL_TOTAL_CORRECT = 0
+# Outcomes by run and batch. Spark may repeat a batch after a failure,
+# and then the second count replaces the first instead of being added to it.
+OUTCOMES = defaultdict(dict)
+# The row numbers of the run given with --run, batch by batch as well. Without --run nothing is kept,
+# so a stream without an end doesn't fill the memory.
+ROWS = {}
 
-def process_batch(df, epoch_id):
+
+def features(columns):
+    """Six of the 41 features and the label."""
+    return [
+        columns[0].cast("float").alias("duration"),
+        columns[1].alias("protocol_type"),
+        columns[2].alias("service"),
+        columns[3].alias("flag"),
+        columns[4].cast("float").alias("src_bytes"),
+        columns[5].cast("float").alias("dst_bytes"),
+        columns[41].alias("label_raw"),
+        when(columns[41] == "normal", 0.0).otherwise(1.0).alias("label"),
+    ]
+
+
+def training_rows(rows=TRAINING_ROWS):
+    """The first lines of the file, or all of them with None. Spark's limit() promises a number of rows but not which ones."""
+    with open(DATA_PATH) as file:
+        return [line.rstrip("\n") for line in islice(file, rows)]
+
+
+def table(spark, lines):
+    """Lines of an NSL-KDD file as features and label."""
+    cells = spark.createDataFrame([(line,) for line in lines], ["line"]).select(split("line", ",").alias("cols"))
+    return cells.select(*features(col("cols")))
+
+
+def classifier(one_hot=False):
     """
-    Calculates Batch and Global Accuracy and prints the summary table.
-    No database operations here to ensure maximum stability.
+    The indexer numbers the categories by how often they occur, and the model reads those numbers as distances.
+    One-hot encoding avoids that, but did worse here, see compare_models.py.
     """
-    global GLOBAL_TOTAL_RECORDS, GLOBAL_TOTAL_CORRECT
-    
-    # Persist the dataframe to prevent re-computation
-    df.persist()
-    batch_total = df.count()
-    
-    if batch_total > 0:
-        # Calculate correct predictions in this batch
-        batch_correct = df.filter(col("is_correct") == 1).count()
-        batch_accuracy = (batch_correct / batch_total) * 100
-        
-        # Update Global Metrics
-        GLOBAL_TOTAL_RECORDS += batch_total
-        GLOBAL_TOTAL_CORRECT += batch_correct
-        global_accuracy = (GLOBAL_TOTAL_CORRECT / GLOBAL_TOTAL_RECORDS) * 100
-        
-        # --- PRINT THE REPORT ---
-        print(f"\n=================================================")
-        print(f"BATCH ID: {epoch_id}")
-        print(f"-------------------------------------------------")
-        print(f"RECORDS IN BATCH      : {batch_total}")
-        print(f"BATCH ACCURACY        : %{batch_accuracy:.2f}")
-        print(f"-------------------------------------------------")
-        print(f"TOTAL RECORDS         : {GLOBAL_TOTAL_RECORDS}")
-        print(f"GLOBAL ACCURACY       : %{global_accuracy:.2f}")
-        print(f"=================================================")
-        
-        # Show sample rows for verification
-        df.select("protocol_type", "service", "label_raw", "prediction", "is_correct").show(10, truncate=False)
-    else:
-        print(f"\nBatch {epoch_id} is empty.")
-        
-    # Unpersist to free memory
-    df.unpersist()
+    encoders = [StringIndexer(inputCols=TEXT_COLUMNS, outputCols=[f"{name}_ind" for name in TEXT_COLUMNS],
+                              handleInvalid="keep")]
+    if one_hot:
+        encoders.append(OneHotEncoder(inputCols=encoders[0].getOutputCols(),
+                                      outputCols=[f"{name}_vec" for name in TEXT_COLUMNS]))
+    return Pipeline(stages=[
+        *encoders,
+        VectorAssembler(inputCols=["duration", *encoders[-1].getOutputCols(), "src_bytes", "dst_bytes"],
+                        outputCol="features"),
+        LogisticRegression(featuresCol="features", labelCol="label", maxIter=10),
+    ])
+
+
+def outcome_columns(known_attacks):
+    """
+    The possible outcomes of a prediction. Accuracy alone would hide how many attacks get through.
+    An attack is new if its type is not among the training rows.
+    """
+    attack, alarm, new = col("label") == 1.0, col("prediction") == 1.0, ~col("label_raw").isin(known_attacks)
+    return [
+        count(when(attack & alarm, 1)).alias("caught"),
+        count(when(attack & ~alarm, 1)).alias("missed"),
+        count(when(~attack & alarm, 1)).alias("false_alarms"),
+        count(when(~attack & ~alarm, 1)).alias("passed"),
+        count(when(attack & new & alarm, 1)).alias("new_caught"),
+        count(when(attack & new & ~alarm, 1)).alias("new_missed"),
+    ]
+
+
+def share(part, whole):
+    return f"{part} of {whole} ({100 * part / whole:.2f}%)" if whole else "none"
+
+
+def report(title, outcomes):
+    caught, missed, false_alarms, passed = (outcomes[name] for name in ("caught", "missed", "false_alarms", "passed"))
+    new_caught, new_attacks = outcomes["new_caught"], outcomes["new_caught"] + outcomes["new_missed"]
+    print(f"\n{title}")
+    print(f"  RIGHT ANSWERS         : {share(caught + passed, caught + missed + false_alarms + passed)}")
+    print(f"  ATTACKS CAUGHT        : {share(caught, caught + missed)}")
+    print(f"    types in training   : {share(caught - new_caught, caught + missed - new_attacks)}")
+    print(f"    types not in it     : {share(new_caught, new_attacks)}")
+    print(f"  WRONG ALARMS          : {share(false_alarms, caught + false_alarms)}", flush=True)
+
+
+def total(run):
+    return sum(OUTCOMES[run].values(), Counter())
+
+
+def records(outcomes):
+    return sum(outcomes[name] for name in ("caught", "missed", "false_alarms", "passed"))
+
+
+def process_batch(known_attacks, checked_run):
+    def process(batch, batch_id):
+        batch.persist()
+        if checked_run:
+            ROWS[batch_id] = [found.row for found in batch.filter(col("run") == checked_run).select("row").collect()]
+        rows = batch.groupBy("run").agg(*outcome_columns(known_attacks)).collect()
+        for row in rows:
+            outcomes = row.asDict()
+            run = outcomes.pop("run")
+            OUTCOMES[run][batch_id] = Counter(outcomes)
+            right = share(outcomes["caught"] + outcomes["passed"], records(outcomes))
+            report(f"Batch {batch_id}, run {run}: {right} right, {records(total(run))} records so far", total(run))
+        if rows:
+            batch.select("row", "protocol_type", "service", "label_raw", "prediction").show(5, truncate=False)
+        else:
+            print(f"\nBatch {batch_id} is empty.", flush=True)
+        batch.unpersist()
+    return process
+
 
 def main():
-    # Initialize Spark Session with Kafka dependency
-    spark = SparkSession.builder \
-        .appName("NetworkIntrusionDetection") \
-        .config("spark.jars.packages", "org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.0") \
-        .getOrCreate()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--once", action="store_true", help="process what is in Kafka now, then stop")
+    parser.add_argument("--run", help="with --once: fail unless every row of this run arrived exactly once")
+    parser.add_argument("--rows", type=row_count, help="how many records the run sent (default: the whole test set)")
+    opts = parser.parse_args()
+    if opts.run and not opts.once:
+        parser.error("--run needs --once, a stream without an end is never complete")
+
+    spark = SparkSession.builder.appName("NetworkIntrusionDetection").getOrCreate()
     spark.sparkContext.setLogLevel("ERROR")
 
-    # --- PHASE 1: TRAINING (Static Data) ---
-    print(">>> Phase 1: Training Model on KDDTrain+...")
-    
-    # Load static dataset for training
-    static_df = spark.read.text(DATA_PATH)
-    
-    # Parse CSV data (Extracting specific columns for the model)
-    processed_df = static_df.select(split(col("value"), ",").alias("cols")).select(
-            col("cols")[0].cast("float").alias("duration"),
-            col("cols")[1].alias("protocol_type"),
-            col("cols")[2].alias("service"),
-            col("cols")[3].alias("flag"),
-            col("cols")[4].cast("float").alias("src_bytes"),
-            col("cols")[5].cast("float").alias("dst_bytes"),
-            col("cols")[41].alias("label_raw")
-        )
-    
-    # Prepare training data: Convert labels 'normal' -> 0.0, others -> 1.0 (Anomaly)
-    # Limiting to 10000 rows for faster training in demo
-    training_data = processed_df.withColumn("label", when(col("label_raw") == "normal", 0.0).otherwise(1.0)).limit(10000)
+    # Phase 1: train on the first rows of the file.
+    training = table(spark, training_rows()).persist()
+    known_attacks = [row.label_raw for row in training.filter("label = 1.0").select("label_raw").distinct().collect()]
+    model = classifier().fit(training)
+    report(f"Training: {training.count()} records with {len(known_attacks)} types of attack",
+           model.transform(training).agg(*outcome_columns(known_attacks)).first().asDict())
+    training.unpersist()
 
-    # Define ML Pipeline Stages
-    indexer_proto = StringIndexer(inputCol="protocol_type", outputCol="protocol_ind", handleInvalid="keep")
-    indexer_serv = StringIndexer(inputCol="service", outputCol="service_ind", handleInvalid="keep")
-    indexer_flag = StringIndexer(inputCol="flag", outputCol="flag_ind", handleInvalid="keep")
-    assembler = VectorAssembler(inputCols=["duration", "protocol_ind", "service_ind", "flag_ind", "src_bytes", "dst_bytes"], outputCol="features")
-    lr = LogisticRegression(featuresCol="features", labelCol="label", maxIter=10)
-    
-    pipeline = Pipeline(stages=[indexer_proto, indexer_serv, indexer_flag, assembler, lr])
-    
-    # Train the Model
-    model = pipeline.fit(training_data)
-    
-    # --- CALCULATE TRAINING ACCURACY (SANITY CHECK) ---
-    print(">>> Evaluating Model on Training Data...")
-    train_predictions = model.transform(training_data)
-    correct_train = train_predictions.filter(col("label") == col("prediction")).count()
-    total_train = train_predictions.count()
-    
-    if total_train > 0:
-        training_accuracy = (correct_train / total_train) * 100
-    else:
-        training_accuracy = 0.0
-
-    print(f"=================================================")
-    print(f"TRAINING SET ACCURACY : %{training_accuracy:.2f}")
-    print(f"TOTAL TRAINING RECORDS: {total_train}")
-    print(f"=================================================")
-    # ----------------------------------------------------
-
-    print(">>> Model Trained. Starting Streaming...")
-
-    # --- PHASE 2: STREAMING (Kafka Data) ---
-    # Read from Kafka Topic
-    raw_stream = spark.readStream \
-        .format("kafka") \
-        .option("kafka.bootstrap.servers", KAFKA_BROKER) \
-        .option("subscribe", KAFKA_TOPIC) \
-        .option("startingOffsets", "latest") \
+    # Phase 2: the stream. From the beginning of the topic, so records sent before this moment count too.
+    schema = StructType().add("run", StringType()).add("row", IntegerType()).add("csv_data", ArrayType(StringType()))
+    stream = (
+        spark.readStream.format("kafka")
+        .option("kafka.bootstrap.servers", KAFKA_BROKER)
+        .option("subscribe", KAFKA_TOPIC)
+        .option("startingOffsets", "earliest")
         .load()
+        .select(from_json(col("value").cast("string"), schema).alias("message"))
+        .select("message.run", "message.row", *features(col("message.csv_data")))
+    )
+    writer = model.transform(stream).writeStream.foreachBatch(process_batch(known_attacks, opts.run))
+    writer = writer.trigger(availableNow=True) if opts.once else writer.trigger(processingTime="5 seconds")
+    print("\n>>> Model trained. Reading the stream...", flush=True)
+    writer.start().awaitTermination()
 
-    # Parse JSON data coming from Kafka
-    json_schema = StructType().add("csv_data", ArrayType(StringType()))
-    streaming_parsed = raw_stream.select(from_json(col("value").cast("string"), json_schema).alias("data")) \
-        .select(col("data.csv_data").alias("cols")).select(
-            col("cols")[0].cast("float").alias("duration"),
-            col("cols")[1].alias("protocol_type"),
-            col("cols")[2].alias("service"),
-            col("cols")[3].alias("flag"),
-            col("cols")[4].cast("float").alias("src_bytes"),
-            col("cols")[5].cast("float").alias("dst_bytes"),
-            col("cols")[41].alias("label_raw")
-        )
+    if opts.run:
+        expected = opts.rows or len(test_rows())
+        found = gaps(ROWS.values(), expected)
+        print(f"\n>>> Run {opts.run}: the model answered {expected - found['missing']} of {expected} rows, "
+              f"{found['repeated']} twice, {found['unknown']} that don't belong to it")
+        return 1 if any(found.values()) else 0
+    return 0
 
-    # Prepare streaming data for prediction
-    streaming_data = streaming_parsed.withColumn("label", when(col("label_raw") == "normal", 0.0).otherwise(1.0))
-    
-    # Make Predictions
-    predictions = model.transform(streaming_data)
-    
-    # Check if prediction is correct
-    processed_stream = predictions.withColumn("is_correct", when(col("label") == col("prediction"), 1).otherwise(0))
-
-    # Output to Console (using process_batch for calculation)
-    query = processed_stream.writeStream \
-        .outputMode("append") \
-        .foreachBatch(process_batch) \
-        .trigger(processingTime="5 seconds") \
-        .start()
-
-    query.awaitTermination()
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

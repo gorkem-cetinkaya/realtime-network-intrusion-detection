@@ -1,0 +1,32 @@
+name: Tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt
+
+      - name: The counting on its own
+        run: python -m unittest discover tests
+
+      # Kafka, Spark and MongoDB start in Docker, as in the README.
+      - name: The whole pipeline with 2,000 records
+        run: sh tests/pipeline.sh
+
+      # On another kind of processor than results/. It shows the numbers, it doesn't judge them.
+      - name: The eight versions of the model
+        run: docker compose exec -T spark-master /opt/spark/bin/spark-submit /opt/spark-apps/compare_models.py
+
+      - name: What the services said
+        if: failure()
+        run: docker compose logs --tail 100

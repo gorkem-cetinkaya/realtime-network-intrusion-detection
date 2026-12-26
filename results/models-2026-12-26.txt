@@ -1,0 +1,14 @@
+Eight versions of the model on the whole test set, 26 December 2026.
+Spark 3.5.0, NumPy 1.24.4, one worker with one core (arm64). The first line is the version the stream uses.
+
+$ docker compose exec spark-master /opt/spark/bin/spark-submit /opt/spark-apps/compare_models.py
+
+Text columns     Numbers    Training rows   Right answers              Attacks caught  False alarms
+by frequency     as given          10,000   18804 of 22544 (83.41%)             9,310           217
+one-hot          as given          10,000   17536 of 22544 (77.79%)             8,787           962
+by frequency     ln(1 + x)         10,000   19208 of 22544 (85.20%)             9,961           464
+one-hot          ln(1 + x)         10,000   17619 of 22544 (78.15%)             8,874           966
+by frequency     as given         125,973   18802 of 22544 (83.40%)             9,308           217
+one-hot          as given         125,973   17538 of 22544 (77.79%)             8,782           955
+by frequency     ln(1 + x)        125,973   19229 of 22544 (85.30%)             9,997           479
+one-hot          ln(1 + x)        125,973   17578 of 22544 (77.97%)             8,827           960

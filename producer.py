@@ -1,52 +1,66 @@
-import time
+"""Replays a labelled dataset through Kafka, one message per connection."""
+import argparse
 import json
+import secrets
+import sys
+import time
+from datetime import datetime, timezone
+
 from kafka import KafkaProducer
+from kafka.errors import KafkaError
 
-# --- CONFIGURATION ---
-KAFKA_BROKER = 'localhost:9092'
-KAFKA_TOPIC = 'network-traffic'
-# We use the TEST dataset for streaming to avoid data leakage
-DATA_FILE = '../data/KDDTest+.txt'  
-SLEEP_TIME = 0.1  # Simulate real-time delay
+from runs import row_count, test_rows
 
-def create_producer():
+KAFKA_TOPIC = "network-traffic"
+
+
+def options():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--delay", type=float, default=0.1, help="seconds between two records (default: 0.1)")
+    parser.add_argument("--rows", type=row_count, help="stop after this many records (default: the whole file)")
+    parser.add_argument("--run", default=f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{secrets.token_hex(2)}",
+                        help="a name for this run (default: the time in UTC and four random digits)")
+    parser.add_argument("--broker", default="127.0.0.1:9092")
+    opts = parser.parse_args()
+    if opts.delay < 0:
+        parser.error("--delay can't be negative")
+    return opts
+
+
+def main():
+    opts = options()
+    # KDDTest+ and not KDDTrain+, whose first rows train the model
+    rows = test_rows()[:opts.rows]
+    producer = KafkaProducer(bootstrap_servers=[opts.broker], acks="all")
+
+    # Handing a record over is not the same as Kafka having it, so both are counted.
+    confirmed, refused = [], []
+    print(f">>> Run {opts.run}: sending {len(rows)} records")
+    sent = 0
     try:
-        producer = KafkaProducer(
-            bootstrap_servers=[KAFKA_BROKER],
-            value_serializer=lambda x: json.dumps(x).encode('utf-8')
-        )
-        print(f">>> Connected to Kafka Broker at {KAFKA_BROKER}")
-        return producer
-    except Exception as e:
-        print(f">>> ERROR: Could not connect to Kafka: {e}")
-        return None
-
-def stream_data():
-    producer = create_producer()
-    if not producer: return
-
-    print(f">>> Starting data stream from {DATA_FILE}...")
-    
-    try:
-        with open(DATA_FILE, 'r') as file:
-            for line in file:
-                # Prepare data
-                data = line.strip().split(',')
-                message = {'csv_data': data}
-
-                # Send to Kafka
-                producer.send(KAFKA_TOPIC, value=message)
-                
-                # Log to console
-                print(f"Sent Message: {data[0:3]}...") 
-                time.sleep(SLEEP_TIME)
-                
-    except FileNotFoundError:
-        print(f">>> ERROR: File {DATA_FILE} not found.")
+        for number, row in enumerate(rows, start=1):
+            message = json.dumps({"run": opts.run, "row": number, "csv_data": row.split(",")})
+            producer.send(KAFKA_TOPIC, message.encode("utf-8")).add_callback(confirmed.append).add_errback(refused.append)
+            sent = number
+            if number % 100 == 0:
+                print(f"sent {number}, confirmed {len(confirmed)}")
+            time.sleep(opts.delay)
     except KeyboardInterrupt:
-        print("\n>>> Streaming stopped by user.")
-    finally:
-        producer.close()
+        print("\n>>> Stopped by user.")
+    producer.flush()
+    producer.close()
+
+    print(f">>> Run {opts.run}: sent {sent}, confirmed by Kafka {len(confirmed)}, refused {len(refused)}")
+    if refused:
+        print(f">>> First reason: {refused[0]!r}", file=sys.stderr)
+    if len(confirmed) != len(rows):
+        return 1
+    print(f">>> To check what was saved: python verify_mongo.py {opts.run}{f' --rows {opts.rows}' if opts.rows else ''}")
+    return 0
+
 
 if __name__ == "__main__":
-    stream_data()
+    try:
+        sys.exit(main())
+    except (KafkaError, OSError) as error:
+        sys.exit(f">>> ERROR: {error!r}")
